@@ -40,9 +40,13 @@ and the user's own terminal need `lanes` on the real PATH: if it is not there, o
    <env> exec <service> …`), never by a fixed container name.
 7. **Code index:** if GitNexus is installed, run `lanes index` after a rebase or large change
    and before impact / detect-changes.
-8. **Clean up** with `lanes rm <name>` only when the user says the work is merged or dropped,
-   or run `lanes prune` (a dry run) after merges and show its list. Never pass `--force` or
-   `--yes` without asking.
+8. **After a merge, the last step is `lanes sync` in the main checkout**, once the user
+   agrees: it pulls the default branch, removes merged lanes and their local branches, and
+   refreshes the index. `lanes status` in the main checkout says when merged lanes are
+   waiting. Remote branches are the forge's job (`lanes doctor` checks the setting). For a
+   single lane that was dropped, not merged: `lanes rm <name>` when the user says so.
+   `lanes prune` without `--yes` is a dry run, to show what sync would remove. Never pass
+   `--force` or `--yes` without asking.
 9. **Never deploy or touch servers from a lane.** That is the integrator's job.
 10. **Before changing a lane that isn't yours, check `ACTIVE` in `lanes ls`.** Recent
     activity means another session may be working there: ask the user, or make your own lane.

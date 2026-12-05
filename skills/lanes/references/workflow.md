@@ -44,7 +44,11 @@ write code; leave warnings about the main checkout to the integrator.
 
 1. Mark the draft ready; wait for a green pipeline.
 2. The integrator merges, then runs `lanes sync` (or the alias `git post-merge`) in the main
-   checkout: pull `main`, remove merged lanes and branches, refresh the index.
+   checkout: pull `main`, remove merged lanes and branches, refresh the index. That is the
+   last step of every merge; `lanes status` in the main checkout reminds you while merged
+   lanes wait. The branch on origin is removed by the forge: turn on "automatically delete
+   head branches" (GitHub) or "Delete source branch by default" (GitLab); `lanes doctor`
+   checks it.
 3. `lanes rm <name>` fetches, then removes the stack, volumes, images, index and folder. It
    refuses while work is uncommitted or unpushed. After a round of merges, `lanes prune` lists every lane
    whose work is merged (squash merges too) and `lanes prune --yes` removes them.

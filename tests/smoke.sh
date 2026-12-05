@@ -82,6 +82,21 @@ check "without the plugin, the briefing is a FIX" 'has "$out" "FIX   SessionStar
 echo '{"enabledPlugins":{"lanes@xudo-lanes":true}}' > "$CLAUDE_CONFIG_DIR/settings.json"
 out="$("$LANES" doctor)" || true
 check "with the plugin enabled, the briefing is ok" 'has "$out" "ok    SessionStart briefing"'
+check "no forge, no check of its branch setting" '! has "$out" "merged branches"'
+# A GitHub repo: forge() reads "github" in the origin URL; a fake gh answers the setting.
+git clone -q --bare "$T/origin.git" "$T/github-acme.git"
+git clone -q "$T/github-acme.git" "$T/gh" 2>/dev/null
+printf '#!/bin/sh\n[ "$1" = api ] && cat "%s"\n' "$T/gh-delete" > "$T/bin/gh"; chmod +x "$T/bin/gh"
+echo false > "$T/gh-delete"
+out="$(cd "$T/gh" && "$LANES" doctor)" || true
+check "GitHub keeping merged branches is a FIX" 'has "$out" "FIX   merged branches stay on GitHub"'
+echo true > "$T/gh-delete"
+out="$(cd "$T/gh" && "$LANES" doctor)" || true
+check "…and ok once GitHub deletes them" 'has "$out" "ok    merged branches are deleted on GitHub"'
+rm "$T/gh-delete"
+out="$(cd "$T/gh" && "$LANES" doctor)" || true
+check "a setting gh cannot read is not a FIX" 'has "$out" "--    could not read the GitHub setting" && ! has "$out" "FIX   merged"'
+rm "$T/bin/gh"
 
 echo "plugin hook"
 mkdir "$T/plain" && git -C "$T/plain" init -q
@@ -202,6 +217,22 @@ out="$("$LANES" rm feat-x 2>&1)" || true
 check "rm fetches, so it deletes a branch merged a moment ago" 'has "$out" "deleted local branch feat/x"'
 check "rm points at a main checkout that is behind" 'has "$out" "behind origin/main"'
 git pull -q --ff-only origin main
+
+echo "status: merged lanes wait for sync"
+"$LANES" new feat/m --no-up --no-index >/dev/null 2>&1
+M="$T/web-lanes/feat-m"
+check "no sync note while no lane is merged" '! has "$("$LANES" status 2>/dev/null)" "lanes sync"'
+git -C "$M" commit -q --allow-empty -m m && git -C "$M" push -q origin feat/m 2>/dev/null
+git -C "$T/web2" fetch -q origin && git -C "$T/web2" merge -q --no-ff -m merge origin/feat/m && git -C "$T/web2" push -q origin main
+git fetch -q origin
+out="$("$LANES" status 2>/dev/null)" || true
+check "status in the main checkout points at sync after a merge" 'has "$out" "NOTE: 1 lane(s) merged into origin/main" && has "$out" "lanes sync"'
+out="$(cd "$M" && "$LANES" status 2>/dev/null)" || true
+check "…but a session in a lane is not sent there" '! has "$out" "lanes sync"'
+"$LANES" sync >/dev/null 2>&1
+check "sync removes the merged lane" '[ ! -d "$M" ] && ! git show-ref -q --verify refs/heads/feat/m'
+check "…pulls the main checkout" '[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]'
+check "…and the note is gone" '! has "$("$LANES" status 2>/dev/null)" "NOTE:"'
 
 echo "rm and ls: unusual setups"
 lane() { "$LANES" new "feat/$1" --no-up --no-index >/dev/null 2>&1; }
