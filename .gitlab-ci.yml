@@ -1,0 +1,39 @@
+# Checks for the private repo. .github/workflows/test.yml runs the same
+# shellcheck and smoke tests for the public version: keep the two in step.
+
+# One pipeline per push: the merge request's when there is one, else the branch's.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+default:
+  interruptible: true
+  timeout: 10 minutes
+
+stages: [secret-scan, test]
+
+gitleaks:
+  stage: secret-scan
+  image: { name: "zricethezav/gitleaks:v8.18.4", entrypoint: [""] }
+  script:
+    - gitleaks detect --source . --no-git --verbose --no-banner --redact
+
+shellcheck:
+  stage: test
+  image: koalaman/shellcheck-alpine:v0.11.0
+  script:
+    - shellcheck -S warning bin/lanes hooks/session-start.sh install.sh tests/*.sh
+
+# Offline apart from the packages: the tests make their own repositories and
+# fake docker and gitnexus. iproute2 is for `ss`, which picks free ports.
+smoke:
+  stage: test
+  image: ubuntu:24.04
+  before_script:
+    - apt-get update -qq
+    - apt-get install -qq -y --no-install-recommends git iproute2 jq >/dev/null
+  script:
+    - tests/smoke.sh
