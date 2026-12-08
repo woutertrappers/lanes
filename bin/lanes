@@ -612,6 +612,15 @@ cmd_status() {
   # Runs at every session start: local refs only, no fetch. The drafts call
   # is the one network step, and it has its own timeout.
   cmd_ls --no-fetch 2>/dev/null || true
+  # Only for the session in the main checkout, the integrator: sync removes
+  # lanes, so a session in a lane must not be sent there (see main_warnings).
+  if [ "$top" = "$MAIN" ] && [ "$branch" = "$LANES_DEFAULT_BRANCH" ]; then
+    local merged; merged="$(merged_lane_count)"
+    if [ "$merged" -gt 0 ]; then
+      echo "NOTE: $merged lane(s) merged into $LANES_BASE. The last step after a merge, here, once the user agrees:"
+      echo "  lanes sync — pulls $LANES_DEFAULT_BRANCH, removes merged lanes and branches, refreshes the index"
+    fi
+  fi
   drafts="$(open_drafts)"
   [ -n "$drafts" ] && { echo ""; echo "Open drafts (claims):"; echo "$drafts" | sed 's/^/  /'; }
   if [ -n "$branch" ] && [ "$branch" != "$LANES_DEFAULT_BRANCH" ]; then
@@ -701,7 +710,7 @@ all_upstream() {  # all_upstream <rev>
   [ -n "$out" ] && ! printf '%s\n' "$out" | grep -q '^+'
 }
 
-prune_verdict() {  # prune_verdict <dir> <branch>
+prune_verdict() {  # prune_verdict <dir> <branch> [local]: "local" skips the forge (no network)
   local dir="$1" b="$2" head h changes
   [ -n "$b" ] || { echo "keep detached HEAD"; return; }
   changes="$(dirty_status "$dir" 2>/dev/null)" || { echo "keep git status fails"; return; }
@@ -714,6 +723,7 @@ prune_verdict() {  # prune_verdict <dir> <branch>
   if all_upstream "$head"; then
     echo "prune merged into $LANES_BASE after a rebase (same patches)"; return
   fi
+  [ "${3:-}" = local ] && { echo "keep not merged (forge not asked)"; return; }
   for h in $(merged_heads "$b"); do
     if [ "$h" = "$head" ] || git -C "$MAIN" merge-base --is-ancestor "$head" "$h" 2>/dev/null; then
       echo "prune merged PR/MR (squash) at ${h:0:8}"; return
@@ -723,6 +733,17 @@ prune_verdict() {  # prune_verdict <dir> <branch>
     fi
   done
   echo "keep not merged"
+}
+
+# Lanes whose work is in the base by git alone (merge, fast-forward, rebase);
+# squash merges need the forge and are left to prune. Local refs, no network.
+merged_lane_count() {
+  local path branch n=0
+  while IFS=$'\t' read -r path branch; do
+    [ "$path" = "$MAIN" ] && continue
+    case "$(prune_verdict "$path" "$branch" local)" in prune*) n=$((n + 1));; esac
+  done < <(worktree_rows)
+  echo "$n"
 }
 
 cmd_prune() {
@@ -838,6 +859,23 @@ cmd_doctor() {
   case "$(forge)" in
     github) check "gh CLI (draft PRs)" 'command -v gh >/dev/null';;
     gitlab) check "glab CLI (listing drafts)" 'command -v glab >/dev/null' "optional: claim works through push options";;
+  esac
+  # lanes cleans up locally; the forge removes the merged branch on origin.
+  local del
+  case "$(forge)" in
+    github) del="$(cd "$MAIN" && timeout 8 gh api 'repos/{owner}/{repo}' --jq .delete_branch_on_merge 2>/dev/null)" || del=""
+      case "$del" in
+        true) echo "  ok    merged branches are deleted on GitHub";;
+        false) echo "  FIX   merged branches stay on GitHub — gh api -X PATCH 'repos/{owner}/{repo}' -F delete_branch_on_merge=true"; ok=0;;
+        *) echo "  --    could not read the GitHub setting for deleting merged branches (gh auth status?)";;
+      esac;;
+    gitlab) del="$(cd "$MAIN" && timeout 8 glab api projects/:id 2>/dev/null)" || del=""
+      case "$del" in
+        *'"remove_source_branch_after_merge":true'*) echo "  ok    merged branches are deleted on GitLab";;
+        *'"remove_source_branch_after_merge":false'*)
+          echo "  FIX   merged branches stay on GitLab unless lanes claim opened the MR — Settings → Merge requests → Enable \"Delete source branch\" by default"; ok=0;;
+        *) echo "  --    could not read the GitLab setting for deleting merged branches (glab auth status?)";;
+      esac;;
   esac
   gitnexus_bin && echo "  ok    GitNexus found: one index per lane" || echo "  --    GitNexus not found (optional)"
   check "SessionStart briefing (lanes plugin, or a hook in .claude/settings.json)" \
