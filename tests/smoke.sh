@@ -309,6 +309,34 @@ printf 'LANES_ROOT="$(dirname "$MAIN")/shop-wt"\nLANES_COMPOSE_FILE=""\nLANES_GI
 "$LANES" new feat/rooted --no-up --no-index >/dev/null 2>&1
 check "\$(dirname \"\$MAIN\") in LANES_ROOT still works" '[ -d "$T/shop-wt/feat-rooted" ]'
 
+echo "ssh: a quiet connection does not hang"
+# A fake ssh that logs its options and runs git's remote side locally: a real
+# ssh transport without a network.
+printf '#!/bin/sh\necho "$*" >> "%s"\nfor a; do last="$a"; done\nexec sh -c "$last"\n' "$T/ssh.log" > "$T/bin/ssh"
+chmod +x "$T/bin/ssh"
+git clone -q --bare "$T/origin.git" "$T/net.git"
+git clone -q "fake:$T/net.git" "$T/net" 2>/dev/null
+git clone -q "fake:$T/net.git" "$T/net2" 2>/dev/null
+cd "$T/net"
+printf 'LANES_COMPOSE_FILE=""\n' > .lanes.conf && echo .lanes.conf >> .git/info/exclude
+every_ssh() { [ -s "$T/ssh.log" ] && ! grep -v -- "$1" "$T/ssh.log" >/dev/null; }
+: > "$T/ssh.log"; "$LANES" ls >/dev/null 2>&1
+check "a fetch sets keepalives and never prompts" 'every_ssh "ServerAliveInterval=10" && every_ssh "BatchMode=yes"'
+git -C "$T/net2" commit -q --allow-empty -m moved && git -C "$T/net2" push -q origin main 2>/dev/null
+: > "$T/ssh.log"; "$LANES" sync >/dev/null 2>&1
+check "sync pulls through the same ssh options" '[ "$(grep -c . "$T/ssh.log")" -ge 2 ] && every_ssh "ServerAliveInterval=10"'
+check "…and the pull got there" '[ "$(git rev-parse HEAD)" = "$(git -C "$T/net2" rev-parse HEAD)" ]'
+"$LANES" new feat/n --no-up --no-index >/dev/null 2>&1
+git -C "$T/net-lanes/feat-n" commit -q --allow-empty -m n
+: > "$T/ssh.log"; (cd "$T/net-lanes/feat-n" && "$LANES" claim >/dev/null 2>&1) || true
+check "claim pushes with timeouts" 'every_ssh "ConnectTimeout=15" && every_ssh "ServerAliveInterval=10"'
+check "…but may still ask for a passphrase" '! grep -q BatchMode "$T/ssh.log"'
+git -C "$T/net-lanes/feat-n" commit -q --allow-empty -m n2
+: > "$T/ssh.log"; (cd "$T/net-lanes/feat-n" && GIT_SSH_COMMAND="ssh -o User=mine" "$LANES" claim >/dev/null 2>&1) || true
+check "a user's own GIT_SSH_COMMAND is kept for the push" 'every_ssh "User=mine" && ! grep -q ServerAlive "$T/ssh.log"'
+rm "$T/bin/ssh"
+cd "$T/shop"
+
 echo ""
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
