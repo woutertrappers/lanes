@@ -118,8 +118,22 @@ here() { git rev-parse --show-toplevel; }
 env_get() { sed -n "s/^$2=//p" "$1/$LANES_ENV_FILE" 2>/dev/null | tail -1; }
 port_names() { local p; for p in $LANES_PORTS; do echo "${p%%=*}"; done; }
 has_stack() { [ -n "$LANES_COMPOSE_FILE" ] && [ -f "$1/$LANES_COMPOSE_FILE" ]; }
-no_prompt() { GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=5" "$@"; }
+# ConnectTimeout only covers setting up the connection. Keepalives end one
+# that goes quiet afterwards (~30 s without an answer) instead of hanging
+# forever; a slow transfer that still answers carries on.
+SSH_KEEPALIVE="-o ServerAliveInterval=10 -o ServerAliveCountMax=3"
+no_prompt() { GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=5 $SSH_KEEPALIVE" "$@"; }
 quiet_git() { no_prompt git "$@"; }
+# For a push someone may run by hand: the same timeouts, but ssh may still ask
+# for a key passphrase. A user's own ssh command (GIT_SSH_COMMAND, GIT_SSH,
+# core.sshCommand) wins: it may carry a key or a jump host lanes can't know.
+net_git() {
+  if [ -n "${GIT_SSH_COMMAND:-}${GIT_SSH:-}" ] || git config core.sshCommand >/dev/null 2>&1; then
+    git "$@"
+  else
+    GIT_SSH_COMMAND="ssh -o ConnectTimeout=15 $SSH_KEEPALIVE" git "$@"
+  fi
+}
 
 # Refresh the refs rm judges by: origin, plus the remote of a LANES_BASE that
 # lives on another one. A remote that stops answering must not hang rm (or the
@@ -587,12 +601,12 @@ cmd_claim() {
     git commit -q --allow-empty -m "chore: start $branch"
   fi
   case "$(forge)" in
-    gitlab) git push -u origin HEAD -o merge_request.create -o "merge_request.target=$LANES_DEFAULT_BRANCH" \
+    gitlab) net_git push -u origin HEAD -o merge_request.create -o "merge_request.target=$LANES_DEFAULT_BRANCH" \
               -o merge_request.remove_source_branch -o "merge_request.title=Draft: $branch";;
     github) command -v gh >/dev/null || die "claim on GitHub needs the gh CLI"
-            git push -u origin HEAD
+            net_git push -u origin HEAD
             gh pr create --draft --base "$LANES_DEFAULT_BRANCH" --title "$branch" --body "Claimed by a lanes session. Work in progress.";;
-    *) git push -u origin HEAD; log "unknown forge — pushed; open a draft PR by hand";;
+    *) net_git push -u origin HEAD; log "unknown forge — pushed; open a draft PR by hand";;
   esac
 }
 
@@ -800,7 +814,9 @@ cmd_sync() {
     git -C "$MAIN" switch -q "$LANES_DEFAULT_BRANCH"
   fi
   log "pulling $LANES_DEFAULT_BRANCH..."
-  git -C "$MAIN" pull -q --ff-only origin "$LANES_DEFAULT_BRANCH"
+  # The fetch above needed no prompt either, so the pull can't need one.
+  quiet_git -C "$MAIN" pull -q --ff-only origin "$LANES_DEFAULT_BRANCH" \
+    || die "sync: git pull failed (no answer from origin, or main has diverged: git status)"
   log "now at $(git -C "$MAIN" log --oneline -1)"
   cmd_prune --yes
   # Local branches without a lane.
