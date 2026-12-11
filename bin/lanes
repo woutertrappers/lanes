@@ -15,7 +15,7 @@
 #   lanes overlap [branch]            # files this branch shares with other open branches
 #   lanes claim [--empty]             # push + open a draft PR/MR: your claim on the work
 #   lanes status                      # overview for a SessionStart hook
-#   lanes index                       # (re)build this checkout's GitNexus index, if installed
+#   lanes index [--bg|--if-stale]     # (re)build this checkout's GitNexus index, if installed
 #   lanes url                         # in a lane: the app URL
 #   lanes rm <name> [--force]         # stack, volumes, images, index and worktree gone
 #   lanes prune [--yes]               # remove every lane whose work is merged (dry run without --yes)
@@ -32,6 +32,9 @@
 # MIT License — https://github.com/woutertrappers/lanes
 
 set -euo pipefail
+# Git steps lanes takes itself (worktree add, pull) fire the index hooks too;
+# they skip, because lanes indexes where it needs to.
+export LANES_RUNNING=1
 
 die() { echo "lanes: $*" >&2; exit 1; }
 log() { echo "[lanes] $*"; }
@@ -60,9 +63,11 @@ LANES_GITNEXUS="auto"                    # auto | off
 LANES_AGENT_PREFIX="agent"               # branch prefix for Claude-made worktrees with a random name
 LANES_HOOK_UP=0                          # WorktreeCreate: also build + start the stack (slow for subagents)
 LANES_HOOK_INDEX=1                       # WorktreeCreate: build the GitNexus index (if installed)
+LANES_INDEX_HOOKS=1                      # git hooks refresh an existing index after commit, rebase, checkout, pull
 LANES_SETTINGS=" LANES_NAME LANES_ROOT LANES_BASE LANES_DEFAULT_BRANCH LANES_BRANCH_TYPES
   LANES_COMPOSE_FILE LANES_ENV_FILE LANES_PORTS LANES_EXTRA_ENV LANES_URL LANES_DB_SERVICE
-  LANES_DB_BOOTSTRAP LANES_DB_DEFAULT LANES_GITNEXUS LANES_AGENT_PREFIX LANES_HOOK_UP LANES_HOOK_INDEX "
+  LANES_DB_BOOTSTRAP LANES_DB_DEFAULT LANES_GITNEXUS LANES_AGENT_PREFIX LANES_HOOK_UP LANES_HOOK_INDEX
+  LANES_INDEX_HOOKS "
 
 # .lanes.conf is data, not code: lanes runs at every session start (plugin
 # hook), also in a repo you just cloned. KEY=value, KEY="value" or
@@ -90,7 +95,8 @@ check_settings() {
   for p in $LANES_PORTS; do
     [[ "$p" =~ ^[A-Za-z_][A-Za-z0-9_]*=[0-9]+$ ]] || die "LANES_PORTS entry '$p': write NAME=port, e.g. FRONTEND_PORT=5173"
   done
-  [[ "$LANES_HOOK_UP$LANES_HOOK_INDEX" =~ ^[01][01]$ ]] || die "LANES_HOOK_UP and LANES_HOOK_INDEX are 0 or 1"
+  [[ "$LANES_HOOK_UP$LANES_HOOK_INDEX$LANES_INDEX_HOOKS" =~ ^[01][01][01]$ ]] \
+    || die "LANES_HOOK_UP, LANES_HOOK_INDEX and LANES_INDEX_HOOKS are 0 or 1"
   # Both end up as git arguments, where a leading - is read as an option.
   case "$LANES_DEFAULT_BRANCH" in -*) die "LANES_DEFAULT_BRANCH can't start with -";; esac
   case "$LANES_BASE" in -*) die "LANES_BASE can't start with -";; esac
@@ -280,7 +286,7 @@ gitnexus_bin() {  # sets GX to the command (an array: the path may hold spaces)
   else return 1; fi
 }
 
-index_dir() {
+index_dir() {  # the analyze itself; callers hold the checkout's index lock
   local name
   gitnexus_bin || return 0
   name="$LANES_NAME-$(basename "$1")"; [ "$1" = "$MAIN" ] && name="$LANES_NAME"
@@ -289,13 +295,132 @@ index_dir() {
     && log "GitNexus: index up to date" || log "WARNING: GitNexus analyze failed — run lanes index"
 }
 
-index_status() {
+has_index() { [ -f "$1/.gitnexus/meta.json" ]; }
+
+# Why a checkout's index is behind its code; prints nothing and fails when it
+# is current. analyze indexes the working tree, so an uncommitted file changed
+# after the last index counts too. A branch switch to the same commit doesn't.
+index_stale() {  # index_stale <dir>
   local meta="$1/.gitnexus/meta.json" indexed head
-  gitnexus_bin >/dev/null || return 0
-  [ -f "$meta" ] || { echo "GitNexus: no index for this checkout — run lanes index"; return 0; }
+  has_index "$1" || { echo "no index for this checkout"; return 0; }
   indexed="$(sed -n 's/.*"lastCommit": *"\([0-9a-f]*\)".*/\1/p' "$meta" | head -1)"
-  head="$(git -C "$1" rev-parse HEAD)"
-  [ "$indexed" = "$head" ] || echo "GitNexus: index at ${indexed:0:7}, HEAD at ${head:0:7} — run lanes index before impact/detect-changes"
+  head="$(git -C "$1" rev-parse HEAD 2>/dev/null)"
+  [ "$indexed" = "$head" ] || { echo "index at ${indexed:0:7}, HEAD at ${head:0:7}"; return 0; }
+  newest_change "$1"
+  if [ -n "$NEWEST" ] && [ "$NEWEST" -nt "$meta" ]; then echo "uncommitted changes since the last index"; return 0; fi
+  return 1
+}
+
+# One analyze per checkout at a time: the git hooks, a session's check before a
+# GitNexus tool and lanes itself may all ask at once. The lock file holds the
+# owner's pid, so one that died (killed hook, reboot) is taken over, not waited
+# for forever. noclobber for the exclusive create, as in lock_lanes.
+index_files() { INDEX_GD="$(git -C "$1" rev-parse --absolute-git-dir)"; INDEX_LOCK="$INDEX_GD/lanes-index.lock"; INDEX_PENDING="$INDEX_GD/lanes-index.pending"; }
+take_index_lock() {  # take_index_lock <lock> <pid>
+  local pid
+  ( set -C; echo "$2" > "$1" ) 2>/dev/null && return 0
+  pid="$(cat "$1" 2>/dev/null || true)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 1
+  rm -f "$1"
+  ( set -C; echo "$2" > "$1" ) 2>/dev/null
+}
+index_running() {  # index_running <dir>: someone holds its index lock
+  local pid; index_files "$1"
+  pid="$(cat "$INDEX_LOCK" 2>/dev/null || true)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+# In the foreground: wait for a running refresh, then index. A refresh that was
+# asked for in the meantime is covered by this one.
+index_now() {  # index_now <dir>
+  local i
+  gitnexus_bin || return 0
+  ensure_index_hooks
+  index_files "$1"
+  for i in $(seq 1 1800); do
+    take_index_lock "$INDEX_LOCK" "$$" && break
+    [ "$i" = 1 ] && log "GitNexus: waiting for the refresh that is running in $(basename "$1")..."
+    [ "$i" = 1800 ] && { log "WARNING: GitNexus refresh still running after 30 min — not indexing"; return 0; }
+    sleep 1
+  done
+  trap 'rm -f "$INDEX_LOCK"' EXIT
+  rm -f "$INDEX_PENDING"
+  index_dir "$1"
+  rm -f "$INDEX_LOCK"; trap - EXIT
+}
+
+# In the background, for the git hooks: returns at once. A request while a
+# refresh runs leaves a pending mark; the runner looks for it before it lets go
+# of the lock and again after, so no request is lost and a burst of commits (a
+# rebase) costs at most one extra run. Only for a checkout that has an index:
+# a lane made with --no-index stays without one.
+index_bg() {  # index_bg <dir>
+  [ "$LANES_INDEX_HOOKS" = 1 ] && gitnexus_bin && has_index "$1" || return 0
+  index_stale "$1" >/dev/null || return 0
+  index_files "$1"
+  : > "$INDEX_PENDING"
+  ( index_runner "$1" ) </dev/null >/dev/null 2>&1 &
+  disown 2>/dev/null || true
+}
+index_runner() {  # index_runner <dir>
+  local me="$BASHPID"
+  renice -n 10 -p "$me" >/dev/null 2>&1 || true
+  index_files "$1"
+  while [ -e "$INDEX_PENDING" ]; do
+    take_index_lock "$INDEX_LOCK" "$me" || return 0     # its owner will see the mark
+    trap 'rm -f "$INDEX_LOCK"' EXIT
+    while [ -e "$INDEX_PENDING" ]; do
+      rm -f "$INDEX_PENDING"
+      index_stale "$1" >/dev/null && index_dir "$1" > "$INDEX_GD/lanes-index.log" 2>&1
+    done
+    rm -f "$INDEX_LOCK"; trap - EXIT
+  done
+}
+
+index_status() {
+  local why
+  gitnexus_bin || return 0
+  why="$(index_stale "$1")" || return 0
+  if index_running "$1"; then echo "GitNexus: refreshing in the background ($why)"
+  else echo "GitNexus: $why — run lanes index before impact/detect-changes"; fi
+}
+
+# ── git hooks that keep the index current ────────────────────────────
+# post-commit, post-rewrite (rebase, amend), post-checkout (branch switch) and
+# post-merge (pull) run `lanes index --bg`. They live in the repo's own hooks
+# folder, which every worktree shares. lanes writes a hook only where there is
+# none, and rewrites only its own; a hook of yours, or core.hooksPath (husky,
+# lefthook), is left alone and lanes doctor says what to add.
+INDEX_HOOKS="post-commit post-rewrite post-checkout post-merge"
+INDEX_HOOK_MARK="# lanes: refresh the GitNexus index"
+INDEX_HOOK_LINE="lanes index --bg >/dev/null 2>&1"
+hooks_dir() { echo "$(cd "$MAIN" && cd "$(git rev-parse --git-common-dir)" && pwd)/hooks"; }
+
+index_hook_body() {
+  local self; self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  cat <<EOF
+#!/bin/sh
+$INDEX_HOOK_MARK in the background (LANES_INDEX_HOOKS=1).
+# Written by lanes; it rewrites this file, so put your own steps in another hook.
+[ -n "\${LANES_RUNNING:-}" ] && exit 0                     # a step lanes takes itself
+[ "\$(basename "\$0")" = post-checkout ] && [ "\${3:-1}" = 0 ] && exit 0   # files, not a branch
+lanes=lanes; command -v lanes >/dev/null 2>&1 || lanes=$(printf '%q' "$self")
+"\$lanes" index --bg >/dev/null 2>&1 </dev/null
+exit 0
+EOF
+}
+
+ensure_index_hooks() {
+  local dir h f body
+  [ "$LANES_INDEX_HOOKS" = 1 ] || return 0
+  [ -z "$(git -C "$MAIN" config --get core.hooksPath 2>/dev/null)" ] || return 0
+  dir="$(hooks_dir)"; body="$(index_hook_body)"
+  for h in $INDEX_HOOKS; do
+    f="$dir/$h"
+    if [ ! -e "$f" ] || { grep -qsF "$INDEX_HOOK_MARK" "$f" && [ "$(cat "$f")" != "$body" ]; }; then
+      mkdir -p "$dir" && printf '%s\n' "$body" > "$f" && chmod +x "$f"
+    fi
+  done
 }
 
 # ── forge: GitHub (gh) or GitLab (glab / push options) ──────────────
@@ -378,7 +503,7 @@ adopt_dir() {  # adopt_dir <dir> <index 0|1> <up 0|1> <db>
     unlock_lanes
     log "lane runtime for $(basename "$dir"): project $project$( [ -n "$LANES_PORTS" ] && printf ', ports +%s' "$n")"
   fi
-  [ "$index" = 1 ] && index_dir "$dir"
+  [ "$index" = 1 ] && index_now "$dir"
   if [ "$up" = 1 ]; then LANE_DIR="$dir" cmd_up --db "$db"; fi
   return 0
 }
@@ -459,7 +584,20 @@ cmd_hook() {
 
 cmd_down() { local dir; dir="$(require_lane)"; has_stack "$dir" && compose "$dir" down; }
 cmd_url() { local dir; dir="$(require_lane)"; [ -n "$LANES_URL" ] || die "set LANES_URL in .lanes.conf"; expand "$LANES_URL" "$dir"; }
-cmd_index() { index_dir "$(here)"; }
+# --bg: the git hooks' refresh, returns at once. --if-stale: the check before a
+# GitNexus tool call, indexes only an existing index that is behind its code.
+cmd_index() {
+  local dir why; dir="$(here)"
+  case "${1:-}" in
+    --bg) index_bg "$dir";;
+    --if-stale)
+      gitnexus_bin && has_index "$dir" || return 0
+      why="$(index_stale "$dir")" || return 0
+      log "GitNexus: $why"; index_now "$dir";;
+    "") index_now "$dir";;
+    *) die "index: unknown flag $1 (--bg | --if-stale)";;
+  esac
+}
 
 # One line per worktree, main checkout first: "<path>\t<branch>" (branch empty
 # when detached). Tab-separated, so paths with spaces survive.
@@ -486,17 +624,15 @@ dirty_status() {  # dirty_status <dir> [flags...]
   git --no-optional-locks -C "$dir" status --porcelain "$@" -- "${spec[@]}"
 }
 
-# When something last happened in a checkout, in epoch seconds: the newest of
-# its uncommitted files and its last HEAD move (new lane, commit, switch, merge,
-# rebase). A hint that someone is at work there, not proof either way: reading,
-# running tests or editing inside a submodule leaves no trace.
-# Looks at 2000 files at most, so a large unignored folder can't stall the
-# session hook; then prints "cut" after the time: there may be newer ones.
-last_activity() {  # last_activity <dir>
-  local dir="$1" entry old file paths n=0 cut="" newest="" head="" t=""
+# The newest of a checkout's uncommitted files, in NEWEST (empty: none), with
+# NEWEST_CUT=cut when it stopped after 2000 files, so a large unignored folder
+# can't stall the session hook: there may be newer ones.
+newest_change() {  # newest_change <dir>
+  local dir="$1" entry old file paths n=0
+  NEWEST=""; NEWEST_CUT=""
   while IFS= read -r -d '' entry; do
     n=$((n + 1))
-    if [ "$n" -gt 2000 ]; then cut="cut"; break; fi
+    if [ "$n" -gt 2000 ]; then NEWEST_CUT="cut"; break; fi
     paths=("${entry:3}")
     # A rename or copy is followed by the old path.
     case "${entry:0:2}" in *R*|*C*) IFS= read -r -d '' old || old=""; paths+=("$old");; esac
@@ -506,10 +642,20 @@ last_activity() {  # last_activity <dir>
       # rename that kept the file's time).
       while [ ! -e "$file" ] && [ "$file" != "$dir" ]; do file="${file%/*}"; done
       # -nt is a shell builtin: no process per file, the same on Linux and macOS.
-      if [ -z "$newest" ] || [ "$file" -nt "$newest" ]; then newest="$file"; fi
+      if [ -z "$NEWEST" ] || [ "$file" -nt "$NEWEST" ]; then NEWEST="$file"; fi
     done
   done < <(dirty_status "$dir" -z --untracked-files=all 2>/dev/null)
-  [ -z "$newest" ] || t="$(date -r "$newest" +%s 2>/dev/null || true)"
+}
+
+# When something last happened in a checkout, in epoch seconds: the newest of
+# its uncommitted files and its last HEAD move (new lane, commit, switch, merge,
+# rebase). A hint that someone is at work there, not proof either way: reading,
+# running tests or editing inside a submodule leaves no trace.
+# Prints "cut" after the time when newest_change stopped early.
+last_activity() {  # last_activity <dir>
+  local dir="$1" head="" t="" cut
+  newest_change "$dir"; cut="$NEWEST_CUT"
+  [ -z "$NEWEST" ] || t="$(date -r "$NEWEST" +%s 2>/dev/null || true)"
   head="$(git -C "$dir" log -g -1 --date=unix --format=%gd HEAD 2>/dev/null | sed -n 's/.*@{\([0-9]*\)}$/\1/p' || true)"
   if [ "${head:-0}" -gt "${t:-0}" ]; then t="$head"; fi
   echo "$t $cut"
@@ -839,13 +985,35 @@ cmd_sync() {
     [ -z "$(git -C "$MAIN" for-each-ref --format='%(upstream:track)' "refs/heads/$b" | grep gone)" ] || gone_left="$gone_left $b"
   done
   [ -z "$gone_left" ] || log "remote branch gone but not confirmed merged, kept:$gone_left"
-  index_dir "$MAIN"
+  index_now "$MAIN"
   log "sync done"
 }
 
 plugin_enabled() {  # plugin_enabled <repo top>: lanes plugin on for the user or the project
   grep -qsE '"lanes@xudo-lanes" *: *true' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" \
     "$1/.claude/settings.json" "$1/.claude/settings.local.json"
+}
+
+# Part of doctor: are the git hooks that refresh the index in place?
+index_hooks_check() {
+  local hp h f missing="" foreign=""
+  if [ "$LANES_INDEX_HOOKS" != 1 ]; then echo "  --    git hooks don't refresh the index (LANES_INDEX_HOOKS=0)"; return; fi
+  hp="$(git -C "$MAIN" config --get core.hooksPath 2>/dev/null || true)"
+  if [ -n "$hp" ]; then
+    echo "  FIX   core.hooksPath is $hp, so lanes writes no index hooks — add '$INDEX_HOOK_LINE' to its ${INDEX_HOOKS// /, } hooks, or set LANES_INDEX_HOOKS=0"; ok=0; return
+  fi
+  for h in $INDEX_HOOKS; do
+    f="$(hooks_dir)/$h"
+    if [ ! -e "$f" ]; then missing="$missing $h"
+    elif ! grep -qsF "$INDEX_HOOK_MARK" "$f" && ! grep -qsF "lanes index --bg" "$f"; then foreign="$foreign $h"; fi
+  done
+  if [ -n "$foreign" ]; then
+    echo "  FIX   your own git hook(s)$foreign don't refresh the index — add '$INDEX_HOOK_LINE' to them in $(hooks_dir)"; ok=0
+  elif [ -n "$missing" ]; then
+    echo "  FIX   git hooks that refresh the index are missing:$missing — run lanes index once"; ok=0
+  else
+    echo "  ok    git hooks refresh the index after commit, rebase, checkout and pull"
+  fi
 }
 
 cmd_doctor() {
@@ -893,7 +1061,15 @@ cmd_doctor() {
         *) echo "  --    could not read the GitLab setting for deleting merged branches (glab auth status?)";;
       esac;;
   esac
-  gitnexus_bin && echo "  ok    GitNexus found: one index per lane" || echo "  --    GitNexus not found (optional)"
+  if gitnexus_bin; then
+    echo "  ok    GitNexus found: one index per lane"
+    index_hooks_check
+    check "index check before GitNexus tools (lanes plugin, or a PreToolUse hook in .claude/settings.json)" \
+      'plugin_enabled "$top" || grep -qs "lanes index --if-stale" "$top/.claude/settings.json"' \
+      "claude plugin install lanes@xudo-lanes, or copy the PreToolUse hook from templates/settings.json"
+  else
+    echo "  --    GitNexus not found (optional)"
+  fi
   check "SessionStart briefing (lanes plugin, or a hook in .claude/settings.json)" \
     'plugin_enabled "$top" || grep -qs "lanes status" "$top/.claude/settings.json"' \
     "claude plugin install lanes@xudo-lanes, or copy templates/settings.json"

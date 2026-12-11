@@ -11,6 +11,19 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "mcp__.*gitnexus__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v lanes >/dev/null && lanes index --if-stale 2>/dev/null || true",
+            "timeout": 300,
+            "statusMessage": "lanes: checking the code index"
+          }
+        ]
+      }
     ]
   }
 }

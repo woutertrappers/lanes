@@ -12,8 +12,9 @@ giving every session its own lane:
 - **its own dev stack**: compose project, containers, network, volumes and host ports;
 - **its own database**, cloned from your main dev DB so you can log in at once, or built
   from your migrations;
-- **its own code index**, if you use GitNexus,
-  so impact analysis sees the code this session actually changed.
+- **its own code index**, if you use GitNexus, kept current: git hooks refresh it in the
+  background after every commit, rebase, branch switch and pull, and a stale one is refreshed
+  before any GitNexus tool call, so impact analysis sees the code this session actually changed.
 
 Then it makes the other sessions visible. A `SessionStart` hook tells every new session
 where it is, which lanes exist, which draft PRs claim which work, and which files it shares
@@ -90,7 +91,7 @@ git post-merge                    # pull main, prune merged lanes and branches, 
 | `lanes overlap [branch]` | files shared with other open branches, local and remote |
 | `lanes claim [--empty]` | push + draft PR (GitHub, `gh`) or draft MR (GitLab push options) |
 | `lanes status` | the overview the session hook prints |
-| `lanes index` | rebuild this checkout's GitNexus index |
+| `lanes index [--bg\|--if-stale]` | refresh this checkout's GitNexus index; `--bg` in the background (what the git hooks run), `--if-stale` only when it lags behind the code (what the session hook runs before GitNexus tools) |
 | `lanes up` / `down` / `url` | stack control inside a lane |
 | `lanes rm <name> [--force]` | removes everything; refuses uncommitted or unpushed work; fetches first, so a branch just merged with a merge commit or fast-forward is deleted too (`prune` and `sync` also recognise squash and rebase merges) |
 | `lanes sync` | in the main checkout after merges: switch to `main` if the current branch is merged, `pull --ff-only`, `prune --yes`, delete merged local branches (squash merges confirmed with the forge), refresh the index |
@@ -115,6 +116,13 @@ LANES_DB_BOOTSTRAP="run --rm --no-deps backend npm run db:migrate"
 ```
 
 See [`templates/lanes.conf`](skills/lanes/templates/lanes.conf) for every setting.
+
+With GitNexus installed, the first `lanes index` (or `lanes new`) writes `post-commit`,
+`post-rewrite`, `post-checkout` and `post-merge` hooks into the repo's `.git/hooks`, shared by
+every lane. They refresh an existing index in the background, one run at a time per checkout,
+so a rebase costs at most one extra run. lanes never overwrites a hook of yours, and with
+`core.hooksPath` (husky, lefthook) it writes none: `lanes doctor` then says which line to add.
+`LANES_INDEX_HOOKS=0` turns them off.
 
 ## How a team works with it
 

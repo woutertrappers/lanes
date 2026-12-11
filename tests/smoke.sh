@@ -337,6 +337,109 @@ check "a user's own GIT_SSH_COMMAND is kept for the push" 'every_ssh "User=mine"
 rm "$T/bin/ssh"
 cd "$T/shop"
 
+echo "index freshness"
+# A gitnexus that indexes like the real one: records HEAD in .gitnexus/meta.json
+# (which the real one keeps out of git through info/exclude). GX_SLEEP slows it down.
+mkdir -p "$T/gx"
+cat > "$T/gx/gitnexus" <<EOF
+#!/bin/sh
+echo "\$1 \$(basename "\$PWD")" >> "$T/gx.log"
+if [ "\$1" = analyze ]; then
+  sleep "\${GX_SLEEP:-0}"; mkdir -p .gitnexus
+  printf '{"lastCommit": "%s"}\n' "\$(git rev-parse HEAD)" > .gitnexus/meta.json
+fi
+EOF
+chmod +x "$T/gx/gitnexus"; : > "$T/gx.log"
+OLDPATH="$PATH"; export PATH="$T/gx:$PATH"
+git init -q --bare -b main "$T/idx.git"
+git clone -q "$T/idx.git" "$T/idx" 2>/dev/null
+cd "$T/idx"
+printf '%s\n' .lanes.conf .gitnexus/ >> .git/info/exclude
+printf 'LANES_COMPOSE_FILE=""\n' > .lanes.conf
+echo a > a.txt && git add a.txt && git commit -q -m init && git push -q origin main
+runs() { grep -c "^analyze $1\$" "$T/gx.log" || true; }
+indexed() { sed -n 's/.*"lastCommit": "\([0-9a-f]*\)".*/\1/p' "$1/.gitnexus/meta.json" 2>/dev/null; }
+settled() {  # the index of <dir> reaches HEAD and no refresh is left running
+  local _
+  for _ in $(seq 1 100); do
+    [ "$(indexed "$1")" = "$(git -C "$1" rev-parse HEAD)" ] \
+      && [ ! -e "$(git -C "$1" rev-parse --absolute-git-dir)/lanes-index.lock" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+"$LANES" index >/dev/null
+hooks="$(git rev-parse --git-common-dir)/hooks"
+check "lanes index builds the index" '[ "$(indexed .)" = "$(git rev-parse HEAD)" ]'
+check "…and installs the git hooks that refresh it" 'grep -q "index --bg" "$hooks/post-commit" && [ -x "$hooks/post-rewrite" ]'
+echo b >> a.txt && git commit -q -am b
+check "a commit refreshes the index in the background" 'settled .'
+before="$(runs idx)"
+for i in 1 2 3 4; do echo "$i" >> a.txt && GX_SLEEP=1 git commit -q -am "burst $i"; done
+check "a burst of commits ends on HEAD" 'settled .'
+check "…in at most two runs" '[ $(( $(runs idx) - before )) -le 2 ]'
+
+before="$(runs idx)"
+LANES_RUNNING=1 git commit -q --allow-empty -m quiet; sleep 1
+check "a git step lanes takes itself does not trigger the hook" '[ "$(runs idx)" = "$before" ]'
+out="$("$LANES" status 2>/dev/null)" || true
+check "status names the stale index" 'has "$out" "GitNexus: index at"'
+git checkout -q -- a.txt; sleep 1
+check "a file checkout does not trigger it either" '[ "$(runs idx)" = "$before" ]'
+git switch -q -c feat/other
+check "a branch switch does" 'settled .'
+before="$(runs idx)"; git switch -q main; sleep 1
+check "…but not to the same commit" '[ "$(runs idx)" = "$before" ]'
+
+out="$("$LANES" index --if-stale)"
+check "--if-stale does nothing on a current index" '[ "$(runs idx)" = "$before" ] && [ -z "$out" ]'
+echo c >> a.txt
+out="$("$LANES" index --if-stale)"
+check "--if-stale refreshes after an uncommitted edit" 'has "$out" "uncommitted changes since the last index" && [ "$(runs idx)" = $((before + 1)) ]'
+git checkout -q -- a.txt
+LANES_RUNNING=1 git commit -q --allow-empty -m quiet2
+out="$("$LANES" index --if-stale)"
+check "--if-stale refreshes after a commit" 'has "$out" "HEAD at" && [ "$(indexed .)" = "$(git rev-parse HEAD)" ]'
+
+dead="$(sh -c 'echo $$')"                                   # a process that has ended
+echo "$dead" > "$(git rev-parse --absolute-git-dir)/lanes-index.lock"
+LANES_RUNNING=1 git commit -q --allow-empty -m "after a crash"
+check "a lock whose owner died is taken over" '"$LANES" index --if-stale >/dev/null && [ "$(indexed .)" = "$(git rev-parse HEAD)" ]'
+
+"$LANES" new feat/bare --no-up --no-index >/dev/null 2>&1
+B="$T/idx-lanes/feat-bare"
+git -C "$B" commit -q --allow-empty -m x; sleep 1
+check "a lane made with --no-index gets no index from the hooks" '[ "$(runs feat-bare)" = 0 ] && [ ! -e "$B/.gitnexus" ]'
+"$LANES" new feat/full --no-up >/dev/null 2>&1
+F="$T/idx-lanes/feat-full"; sleep 1
+check "a new lane is indexed once (its worktree add fires no second run)" '[ "$(runs feat-full)" = 1 ]'
+git -C "$F" commit -q --allow-empty -m y
+check "the shared hooks refresh a lane too" 'settled "$F"'
+cp .lanes.conf "$F/"                                        # committed, in a real repo
+out="$(cd "$F" && "$HERE/hooks/index-fresh.sh" </dev/null)"
+check "the plugin hook is quiet on a current index" '[ -z "$out" ]'
+echo z > "$F/z.txt"
+out="$(cd "$F" && echo '{}' | "$HERE/hooks/index-fresh.sh")"
+check "the plugin hook refreshes a stale one before a GitNexus tool" 'has "$out" "uncommitted changes"'
+check "the plugin hook is silent in a repo without .lanes.conf" '[ -z "$(cd "$T/plain" && "$HERE/hooks/index-fresh.sh" </dev/null)" ]'
+
+out="$("$LANES" doctor)" || true
+check "doctor: the index hooks are in place" 'has "$out" "ok    git hooks refresh the index"'
+printf '#!/bin/sh\necho mine\n' > "$hooks/post-merge"
+"$LANES" index >/dev/null
+check "a hook of yours is left alone" 'grep -q "echo mine" "$hooks/post-merge" && ! grep -q lanes "$hooks/post-merge"'
+out="$("$LANES" doctor)" || true
+check "…and doctor says what to add to it" 'has "$out" "FIX   your own git hook(s) post-merge"'
+git config core.hooksPath .husky
+out="$("$LANES" doctor)" || true
+check "with core.hooksPath, doctor asks to add the line there" 'has "$out" "core.hooksPath is .husky"'
+git config --unset core.hooksPath
+printf 'LANES_COMPOSE_FILE=""\nLANES_INDEX_HOOKS=0\n' > .lanes.conf
+before="$(runs idx)"; git commit -q --allow-empty -m off; sleep 1
+check "LANES_INDEX_HOOKS=0 turns the background refresh off" '[ "$(runs idx)" = "$before" ]'
+export PATH="$OLDPATH"
+cd "$T/shop"
+
 echo ""
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

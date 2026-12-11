@@ -38,8 +38,11 @@ and the user's own terminal need `lanes` on the real PATH: if it is not there, o
    put notes in `docs/tasks.d/<branch>.md` or the PR description instead.
 6. **Talk to containers through compose in the lane** (`docker compose --env-file
    <env> exec <service> …`), never by a fixed container name.
-7. **Code index:** if GitNexus is installed, run `lanes index` after a rebase or large change
-   and before impact / detect-changes.
+7. **Code index:** if GitNexus is installed, the index keeps itself current. Git hooks
+   refresh it in the background after a commit, rebase, branch switch or pull, and the
+   PreToolUse hook (plugin, or `templates/settings.json`) refreshes a stale one before any
+   GitNexus tool call. Run `lanes index` yourself only when `lanes status` reports a stale
+   index and no refresh is running, or when `lanes doctor` says the hooks are missing.
 8. **After a merge, the last step is `lanes sync` in the main checkout**, once the user
    agrees: it pulls the default branch, removes merged lanes and their local branches, and
    refreshes the index. `lanes status` in the main checkout says when merged lanes are
@@ -95,7 +98,7 @@ and the user's own terminal need `lanes` on the real PATH: if it is not there, o
 | `lanes overlap` | files this branch shares with other open branches |
 | `lanes claim` | push + draft PR (GitHub via `gh`) or MR (GitLab push options) |
 | `lanes status` | the session-start overview |
-| `lanes index` | refresh the GitNexus index of this checkout |
+| `lanes index [--bg\|--if-stale]` | refresh the GitNexus index of this checkout; `--bg` returns at once (git hooks), `--if-stale` only when it is behind (before GitNexus tools) |
 | `lanes up` / `down` / `url` | stack control inside a lane |
 | `lanes rm <name>` | fetches, then stack, volumes, images, index and worktree gone; refuses uncommitted or unpushed work |
 | `lanes sync` (`git post-merge`) | main checkout after merges: pull, prune lanes and merged branches, reindex; refuses on an unmerged or dirty branch |

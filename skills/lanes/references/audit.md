@@ -20,7 +20,8 @@ variables, registry cleanup) as "unverified — check in GitHub/GitLab", or read
    instruction files (`git log --format='%h %ad %s' -- TASKS.md`), merge commits between
    feature branches, the same commit message twice with different hashes.
 6. **The code index sees the session's checkout** (GitNexus or similar): one index per
-   worktree, or the agent's impact analysis reads stale code.
+   worktree, refreshed after every commit and before the agent queries it, or the agent's
+   impact analysis reads stale code.
 
 ## B. Commit and push
 
