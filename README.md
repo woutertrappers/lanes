@@ -35,8 +35,8 @@ claude plugin marketplace add woutertrappers/lanes
 claude plugin install lanes@xudo-lanes
 ```
 
-That gives Claude the skill, the `lanes` CLI and the session-start briefing (only in repos
-with a `.lanes.conf`). Update with `claude plugin update lanes@xudo-lanes`.
+That gives Claude the skill, the `lanes` CLI, the session-start briefing and the index check
+before GitNexus tool calls (both only in repos with a `.lanes.conf`). Update with `claude plugin update lanes@xudo-lanes`.
 
 The plugin puts `lanes` on Claude's PATH only. For your own terminal, the `git post-merge`
 alias and the worktree hooks, also install the CLI from a clone:
@@ -90,13 +90,13 @@ git post-merge                    # pull main, prune merged lanes and branches, 
 | `lanes ls` | every lane with branch, port, stack state, ahead/behind, uncommitted files and last activity (newest uncommitted file or HEAD move; `<=2h` means at most that long ago, in a large untracked tree); warns when the main checkout is behind `origin` (on the default branch) or has uncommitted changes |
 | `lanes overlap [branch]` | files shared with other open branches, local and remote |
 | `lanes claim [--empty]` | push + draft PR (GitHub, `gh`) or draft MR (GitLab push options) |
-| `lanes status` | the overview the session hook prints |
+| `lanes status` | the overview the session hook prints: this checkout, every lane, open drafts, overlap with other lanes and the state of its code index; in the main checkout, a note when merged lanes wait for `lanes sync` |
 | `lanes index [--bg\|--if-stale]` | refresh this checkout's GitNexus index; `--bg` in the background (what the git hooks run), `--if-stale` only when it lags behind the code (what the session hook runs before GitNexus tools) |
 | `lanes up` / `down` / `url` | stack control inside a lane |
 | `lanes rm <name> [--force]` | removes everything; refuses uncommitted or unpushed work; fetches first, so a branch just merged with a merge commit or fast-forward is deleted too (`prune` and `sync` also recognise squash and rebase merges) |
 | `lanes sync` | in the main checkout after merges: switch to `main` if the current branch is merged, `pull --ff-only`, `prune --yes`, delete merged local branches (squash merges confirmed with the forge), refresh the index |
 | `lanes prune [--yes]` | after merges: removes every lane whose work is merged, squash merges included (asks the forge); dry run without `--yes` |
-| `lanes doctor` | readiness check: compose file, ports, env file, CLIs, hook |
+| `lanes doctor` | readiness check: compose file, ports, env file, CLIs, whether the forge deletes merged branches, the session hooks and the git hooks that refresh the index |
 | `lanes adopt [dir] [--up]` | give a worktree made by any tool its lane runtime |
 | `lanes release [dir]` | stop a lane's runtime, keep the worktree |
 | `lanes hook worktree-create\|worktree-remove` | Claude Code `WorktreeCreate` / `WorktreeRemove` hooks |
