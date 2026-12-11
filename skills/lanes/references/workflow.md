@@ -37,8 +37,9 @@ write code; leave warnings about the main checkout to the integrator.
 - **Shared docs have one writer.** Task lists, plans and agent instructions (`TASKS.md`,
   `CLAUDE.md`, …) are edited by the integrator only. A feature session writes its notes in
   `docs/tasks.d/<branch>.md` or the PR description; the integrator merges them.
-- **Code index:** with GitNexus installed every lane has its own index. Run `lanes index`
-  after a rebase or a large change.
+- **Code index:** with GitNexus installed every lane has its own index. Git hooks refresh it
+  in the background after a commit, rebase, branch switch or pull, and the session hook
+  refreshes a stale one before a GitNexus tool call. `lanes index` does it by hand.
 
 ## Done
 

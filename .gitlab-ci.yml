@@ -25,7 +25,7 @@ shellcheck:
   stage: test
   image: koalaman/shellcheck-alpine:v0.11.0
   script:
-    - shellcheck -S warning bin/lanes hooks/session-start.sh install.sh tests/*.sh
+    - shellcheck -S warning bin/lanes hooks/session-start.sh hooks/index-fresh.sh install.sh tests/*.sh
 
 # Offline apart from the packages: the tests make their own repositories and
 # fake docker and gitnexus. iproute2 is for `ss`, which picks free ports.
