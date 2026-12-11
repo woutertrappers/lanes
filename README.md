@@ -12,7 +12,7 @@ giving every session its own lane:
 - **its own dev stack**: compose project, containers, network, volumes and host ports;
 - **its own database**, cloned from your main dev DB so you can log in at once, or built
   from your migrations;
-- **its own code index**, if you use GitNexus, kept current: git hooks refresh it in the
+- **its own code index**, if you use [GitNexus](https://github.com/abhigyanpatwari/GitNexus), kept current: git hooks refresh it in the
   background after every commit, rebase, branch switch and pull, and a stale one is refreshed
   before any GitNexus tool call, so impact analysis sees the code this session actually changed.
 
@@ -203,7 +203,7 @@ welcome.
 
 ## Help with setup or your dev process
 
-Need a hand setting up lanes in your team, or with the CI/CD and deploy flow around it?
+Need a hand setting up lanes in your team, or with the deploy flow around it?
 I do this as consultancy at [Xudo](https://xudo.be): admin@xudo.be.
 
 ## License
